@@ -230,12 +230,28 @@
     return m ? parseFloat(m[1]) : 60;
   }
 
+  // Clean the text that is sent to Google (the box itself is left as typed):
+  // emoji and pictographs (📌 ✅ …) and markdown asterisks confuse the voice model
+  // and can make it invent or repeat words, so they are dropped before sending.
+  function cleanForSpeech(t) {
+    return t
+      .replace(/\r\n?/g, "\n")
+      .replace(/[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u20E3\uFE0E\uFE0F]/gu, "")
+      .replace(/\u200D(?=\s|$)/gu, "")
+      .replace(/\*{1,3}|_{2,}/g, "")
+      .replace(/\u00A0/g, " ")
+      .replace(/[ \t]+$/gm, "")
+      .replace(/^[ \t]+/gm, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
   async function generate() {
     const key = $("key").value.trim();
     const model = $("model").value.trim();
     const voice = $("voice").value.trim();
     const temp = parseFloat($("temp").value);
-    const text = $("text").value.trim();
+    const text = cleanForSpeech($("text").value);
     if (!key) { $("settingsBox").open = true; status("اول کلید API را وارد کنید.", true); return; }
     if (!text) { status("متنی وارد نشده.", true); return; }
     save(true);
