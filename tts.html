@@ -336,6 +336,7 @@
           rate = new DataView(bytes.buffer).getUint32(24, true);
           bytes = bytes.slice(44);
         }
+        bytes = trimEndBurst(bytes, rate);
         if (cand.finishReason && cand.finishReason !== "STOP") warn.push(i + 1);
         pcm.push(bytes);
       }
@@ -427,6 +428,45 @@
     R.region = null;
     buildReading(t, segs);
     if (!segs) analyzeBlob(blob).then((r) => { R.region = r; computeTimes(); }).catch(() => {});
+  }
+
+  // The voice model sometimes adds a short, very loud crackle at the very end of a
+  // piece, after the speech has finished and gone silent. Cut only that: it must come
+  // after at least 0.16 s of silence, last no more than 0.4 s, be far louder than
+  // speech, reach near the loudest possible level, and still be loud at the very last
+  // moment (real speech fades out before the end; the crackle stops abruptly). Anything else is left untouched.
+  function trimEndBurst(bytes, rate) {
+    const n = Math.floor(bytes.length / 2);
+    const frame = Math.max(1, Math.round(rate * 0.02));
+    const frames = Math.floor(n / frame);
+    if (frames < 40) return bytes;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
+    const rmsAt = (f) => {
+      let s2 = 0;
+      const a = f * frame, e = Math.min(n, a + frame);
+      for (let j = a; j < e; j++) { const v = dv.getInt16(j * 2, true); s2 += v * v; }
+      return Math.sqrt(s2 / (e - a));
+    };
+    const lastFrames = Math.ceil(n / frame);
+    let quiet = 0, tailMax = 0;
+    for (let f = lastFrames - 1; f >= lastFrames - 1 - 30 && f >= 0; f--) {
+      const r = rmsAt(f);
+      if (r < 100) {
+        quiet++;
+        if (quiet >= 8) {
+          const cutFrame = f + quiet;           // first frame after the silence
+          const tailSec = (n - cutFrame * frame) / rate;
+          let peak = 0;
+          for (let j = cutFrame * frame; j < n; j++) { const v = Math.abs(dv.getInt16(j * 2, true)); if (v > peak) peak = v; }
+          if (tailSec > 0 && tailSec <= 0.4 && tailMax > 12000 && peak >= 30000 && rmsAt(lastFrames - 1) > 8000) return bytes.slice(0, cutFrame * frame * 2);
+          return bytes;
+        }
+      } else {
+        quiet = 0;
+        if (r > tailMax) tailMax = r;
+      }
+    }
+    return bytes;
   }
 
   // Where speech starts and ends inside one piece of raw 16-bit audio.
