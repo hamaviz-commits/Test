@@ -95,12 +95,10 @@
         </div>
         <div>
           <label for="temp">دما</label>
-          <input id="temp" class="ltr" type="number" min="0" max="2" step="0.1" value="0">
+          <input id="temp" class="ltr" type="number" min="0" max="2" step="0.1" value="" placeholder="پیش‌فرض">
         </div>
       </div>
-      <label for="instr">دستور به مدل (جدا از متن فرستاده می‌شود و خوانده نمی‌شود)</label>
-      <textarea id="instr" class="ltr" style="min-height:70px">Read the following text exactly as written, word for word, without adding, skipping or changing anything:</textarea>
-      <p class="hint">این دستور جدا از متن شما به مدل داده می‌شود، نه به‌عنوان بخشی از متن. اگر نمی‌خواهید، خالی‌اش کنید.</p>
+      <p class="hint">دما را خالی بگذارید تا مقدار پیش‌فرض گوگل به کار برود. گوگل برای مدل‌های نسل ۳ توصیه می‌کند دما پایین‌تر از پیش‌فرض نباشد، چون ممکن است مدل از مسیر خارج شود.</p>
       <button id="save" class="ghost">ذخیره تنظیمات</button>
     </details>
   </div>
@@ -109,11 +107,18 @@
 <script>
 (function () {
   const $ = (id) => document.getElementById(id);
-  const fields = ["key", "model", "voice", "temp", "instr"];
+  const fields = ["key", "model", "voice", "temp"];
   const PREFIX = "gemini-tts-";
 
   function load() {
     try {
+      // One-time update of older saved settings: temperature 0 and the separate
+      // "read exactly" instruction are no longer used (see generate()).
+      if (localStorage.getItem(PREFIX + "settingsVersion") !== "2") {
+        if (localStorage.getItem(PREFIX + "temp") === "0") localStorage.removeItem(PREFIX + "temp");
+        localStorage.removeItem(PREFIX + "instr");
+        localStorage.setItem(PREFIX + "settingsVersion", "2");
+      }
       fields.forEach((f) => {
         const v = localStorage.getItem(PREFIX + f);
         if (v !== null) $(f).value = v;
@@ -231,13 +236,19 @@
   }
 
   // Clean the text that is sent to Google (the box itself is left as typed):
-  // emoji and pictographs (📌 ✅ …) and markdown asterisks confuse the voice model
-  // and can make it invent or repeat words, so they are dropped before sending.
+  // emoji and pictographs (📌 ✅ …) and markdown symbols (#, >, *, ---) are not
+  // meant to be spoken and confuse the voice model, so they are dropped before
+  // sending. Headings get a full stop so they are read as a heading.
   function cleanForSpeech(t) {
     return t
       .replace(/\r\n?/g, "\n")
       .replace(/[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u20E3\uFE0E\uFE0F]/gu, "")
       .replace(/\u200D(?=\s|$)/gu, "")
+      .replace(/^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/gm, "")                 // --- rules
+      .replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t#]*$/gm, (m, h) =>                // ### headings
+        /[.!?؟:؛…]$/.test(h.replace(/\*+$/, "")) ? h : h + ".")
+      .replace(/^[ \t]*(?:>[ \t]?)+/gm, "")                                     // > quotes
+      .replace(/^[ \t]*[-*•][ \t]+/gm, "")                                      // bullets
       .replace(/\*{1,3}|_{2,}/g, "")
       .replace(/\u00A0/g, " ")
       .replace(/[ \t]+$/gm, "")
@@ -246,30 +257,44 @@
       .trim();
   }
 
+  // Rough length of a normal reading, measured on this voice (about 9.4 Persian
+  // letters and 12 Latin letters per second). Made-up passages make a piece much
+  // longer than this, which is how they are caught.
+  function expectedSeconds(t) {
+    const letters = t.match(/\p{L}/gu) || [];
+    let fa = 0;
+    for (const c of letters) { const k = c.charCodeAt(0); if (k >= 0x0600 && k <= 0x06FF) fa++; }
+    const digits = (t.match(/\p{Nd}/gu) || []).length;
+    return fa / 9.4 + (letters.length - fa) / 12 + digits * 0.35;
+  }
+  function speechSeconds(bytes, rate) {
+    const r = analyzePCM(bytes, rate);
+    return Math.max(0, r.t1 - r.t0);
+  }
+  const tooLong = (sec, exp) => sec > exp * 1.3 + 20;
+  const mmss = (t) => Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
+
   async function generate() {
     const key = $("key").value.trim();
     const model = $("model").value.trim();
     const voice = $("voice").value.trim();
-    const temp = parseFloat($("temp").value);
+    const tempStr = $("temp").value.trim();
+    const temp = tempStr === "" ? NaN : parseFloat(tempStr);
     const text = cleanForSpeech($("text").value);
     if (!key) { $("settingsBox").open = true; status("اول کلید API را وارد کنید.", true); return; }
     if (!text) { status("متنی وارد نشده.", true); return; }
     save(true);
 
-    // The instruction goes in systemInstruction, not in the spoken text, so it is not read aloud.
-    const instr = $("instr").value.trim();
-    let useInstr = !!instr;
+    // Gemini 3.8 TTS reads the text as a verbatim transcript, so no extra instruction
+    // is sent (Google notes that directions written into a TTS request may be spoken aloud).
+    // Temperature is left to Google's default unless set in the settings.
     const makeBody = (piece) => {
-      const b = {
-        contents: [{ role: "user", parts: [{ text: piece }] }],
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          temperature: isNaN(temp) ? 0 : temp,
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } }
-        }
+      const gc = {
+        responseModalities: ["AUDIO"],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } }
       };
-      if (useInstr) b.systemInstruction = { parts: [{ text: instr }] };
-      return b;
+      if (!isNaN(temp)) gc.temperature = temp;
+      return { contents: [{ role: "user", parts: [{ text: piece }] }], generationConfig: gc };
     };
 
     $("go").disabled = true;
@@ -277,8 +302,9 @@
       // 1) Work out how many pieces are needed: as few as the per-minute token limit allows.
       status("در حال شمردن توکن‌های متن…");
       const limit = tokenLimit();
-      const instrTokens = instr ? await countTokens(key, model, instr) : 0;
-      const room = Math.max(1000, limit - instrTokens - 300);
+      // A piece must fit both the per-minute quota and the model's input limit of
+      // 8,192 tokens per request (with a safety margin).
+      const room = Math.max(1000, Math.min(limit - 300, 7800));
       const total = await countTokens(key, model, text);
       let n = Math.max(1, Math.ceil(total / room));
       let pieces = splitInto(text, n);
@@ -297,48 +323,72 @@
       let rate = 24000, lastSend = 0;
       const warn = [];
       let stoppedForDay = false, stopMsg = "";
-      for (let i = 0; i < pieces.length; i++) {
-        const label = pieces.length > 1 ? plan + "بخش " + (i + 1).toLocaleString("fa-IR") + " از " + pieces.length.toLocaleString("fa-IR") : "در حال ساخت صدا…";
-        if (i > 0) {
-          const wait = 62 - (Date.now() - lastSend) / 1000;
-          if (wait > 0) await countdown(wait, plan + "صبر برای سقف دقیقه‌ای قبل از بخش " + (i + 1).toLocaleString("fa-IR"));
-        }
-        let out = null;
-        for (let attempt = 0; attempt < 4 && !out; attempt++) {
+      const suspect = [];   // pieces that still look too long after a retry
+      const retried = [];   // pieces that were made again because the first try looked wrong
+
+      // Ask Google for one piece. Returns { bytes, rate, finish } or null when the
+      // daily quota has run out.
+      async function requestPiece(i, label) {
+        const wait = lastSend ? 62 - (Date.now() - lastSend) / 1000 : 0;
+        if (wait > 0) await countdown(wait, label + "؛ صبر برای سقف دقیقه‌ای");
+        for (let attempt = 0; attempt < 4; attempt++) {
           status(label + "…");
           lastSend = Date.now();
-          let { res, data, msg } = await api(key, model, "generateContent", makeBody(pieces[i]));
-          if (!res.ok && res.status === 400 && useInstr) {
-            useInstr = false; // this model does not take a separate instruction
-            ({ res, data, msg } = await api(key, model, "generateContent", makeBody(pieces[i])));
+          const { res, data, msg } = await api(key, model, "generateContent", makeBody(pieces[i]));
+          if (res.ok) {
+            const cand = data.candidates && data.candidates[0];
+            const parts = (cand && cand.content && cand.content.parts) || [];
+            const audioPart = parts.find((p) => p.inlineData && p.inlineData.data);
+            if (!audioPart) throw new Error("پاسخ گوگل برای بخش " + (i + 1) + " صدا نداشت.");
+            let r = rate;
+            const rm = (audioPart.inlineData.mimeType || "").match(/rate=(\d+)/);
+            if (rm) r = parseInt(rm[1], 10);
+            let bytes = b64ToBytes(audioPart.inlineData.data);
+            if (bytes.length > 44 && String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) === "RIFF") {
+              r = new DataView(bytes.buffer).getUint32(24, true);
+              bytes = bytes.slice(44);
+            }
+            return { bytes: trimEndBurst(bytes, r), rate: r, finish: cand && cand.finishReason };
           }
-          if (res.ok) { out = data; break; }
           if (res.status === 429) {
             const lm = /input_token_count[^]*?limit:\s*(\d+)/i.exec(msg);
             if (lm) { try { localStorage.setItem(PREFIX + "tpm", lm[1]); } catch (e) {} }
-            if (/per day|requests_per_day|PerDay|free_tier_requests/i.test(msg)) { stoppedForDay = true; stopMsg = msg; break; }
+            if (/per day|requests_per_day|PerDay|free_tier_requests/i.test(msg)) { stoppedForDay = true; stopMsg = msg; return null; }
             await countdown(retrySeconds(msg) + 2, label + "؛ سقف دقیقه‌ای پر شد، صبر");
             continue;
           }
           throw new Error(msg);
         }
-        if (stoppedForDay) break;
-        if (!out) throw new Error("بخش " + (i + 1) + " ساخته نشد. چند دقیقه بعد دوباره امتحان کنید.");
-        const cand = out.candidates && out.candidates[0];
-        const parts = (cand && cand.content && cand.content.parts) || [];
-        const audioPart = parts.find((p) => p.inlineData && p.inlineData.data);
-        if (!audioPart) throw new Error("پاسخ گوگل برای بخش " + (i + 1) + " صدا نداشت.");
-        const mime = audioPart.inlineData.mimeType || "";
-        const rm = mime.match(/rate=(\d+)/);
-        if (rm) rate = parseInt(rm[1], 10);
-        let bytes = b64ToBytes(audioPart.inlineData.data);
-        if (bytes.length > 44 && String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) === "RIFF") {
-          rate = new DataView(bytes.buffer).getUint32(24, true);
-          bytes = bytes.slice(44);
+        throw new Error("بخش " + (i + 1) + " ساخته نشد. چند دقیقه بعد دوباره امتحان کنید.");
+      }
+
+      for (let i = 0; i < pieces.length; i++) {
+        const label = pieces.length > 1 ? plan + "بخش " + (i + 1).toLocaleString("fa-IR") + " از " + pieces.length.toLocaleString("fa-IR") : "در حال ساخت صدا";
+        let got = await requestPiece(i, label);
+        if (!got) break;
+        // Safety check: a piece much longer than a normal reading of its text
+        // almost certainly contains made-up speech. Make it once more and keep the
+        // version whose length fits the text.
+        const exp = expectedSeconds(pieces[i]);
+        let sec = speechSeconds(got.bytes, got.rate);
+        if (tooLong(sec, exp)) {
+          retried.push(i + 1);
+          const again = await requestPiece(i, label + "؛ این بخش بلندتر از متن شد (احتمال گفتار ساختگی)، دوباره ساخته می‌شود");
+          if (again) {
+            const sec2 = speechSeconds(again.bytes, again.rate);
+            const similar = Math.abs(sec2 - sec) <= 0.12 * Math.max(sec, sec2);
+            if (Math.abs(sec2 - exp) < Math.abs(sec - exp)) { got = again; sec = sec2; }
+            // Two tries of the same length mean the voice is just slower than usual;
+            // made-up speech does not repeat itself the same way.
+            if (tooLong(sec, exp) && !similar) suspect.push(i);
+          } else {
+            suspect.push(i);
+          }
         }
-        bytes = trimEndBurst(bytes, rate);
-        if (cand.finishReason && cand.finishReason !== "STOP") warn.push(i + 1);
-        pcm.push(bytes);
+        rate = got.rate;
+        if (got.finish && got.finish !== "STOP") warn.push(i + 1);
+        pcm.push(got.bytes);
+        if (stoppedForDay) break;
       }
 
       if (!pcm.length) {
@@ -371,7 +421,11 @@
       if (pieces.length > 1) done = "آماده است. (" + pcm.length.toLocaleString("fa-IR") + " بخش به هم وصل شد)";
       if (stoppedForDay) done = "فقط " + pcm.length.toLocaleString("fa-IR") + " بخش از " + pieces.length.toLocaleString("fa-IR") + " ساخته شد، چون سهمیه روزانه تمام شد. بقیه متن را فردا بسازید.";
       if (warn.length) done += " هشدار: بخش " + warn.join("، ") + " ممکن است کامل نباشد.";
-      if (instr && !useInstr) done += " (این مدل دستور جداگانه را نپذیرفت و صدا بدون آن ساخته شد.)";
+      if (retried.length) done += " بخش " + retried.join("، ") + " بلندتر از متن ساخته شده بود و دوباره ساخته شد.";
+      if (suspect.length) {
+        const where = suspect.filter((i) => segs[i]).map((i) => mmss(segs[i].t0) + " تا " + mmss(segs[i].t1)).join("، ");
+        done += " هشدار: صدا در بازه " + where + " خیلی بلندتر از متن است و ممکن است گفتار ساختگی داشته باشد. آن قسمت را با متن مقایسه کنید.";
+      }
       // Save the file right away, so it is not lost if the page is refreshed.
       try { $("dl").click(); done += " فایل در پوشه دانلود هم ذخیره شد."; } catch (e) {}
       status(done, stoppedForDay);
